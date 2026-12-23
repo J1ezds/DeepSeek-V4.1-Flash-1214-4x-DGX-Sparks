@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -eu
+repo=$(cd -- "$(dirname -- "$0")/../ds41f-4xgx10-switchless" && pwd)
+ckpt=${CHECKPOINT_DIR:-/home/models/hf/DeepSeek-V4.1-Flash-1214-Uncensored}
+cache_dir=${VISION_SSD_DIR:-"$HOME/dsgb10/vision-ssd-uncensored-v17"}
+umask 077
+mkdir -p -- "$cache_dir"
+[[ -d "$cache_dir" && ! -L "$cache_dir" && -O "$cache_dir" ]] || exit 1
+chmod 700 -- "$cache_dir"
+exec docker run --pull never --rm --init --gpus all --network host --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp:rw,nosuid,nodev,size=1536m --cap-drop=ALL --security-opt=no-new-privileges --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 --env PYTHONUNBUFFERED=1 --volume "$repo:$repo:ro" --volume "$ckpt:$ckpt:ro" --mount "type=bind,src=$cache_dir,dst=/vision-ssd" \
+  --env VISION_SSD_DIR=/vision-ssd --env VISION_SSD_GIB --env VISION_MODEL_REVISION \
+  --env MALLOC_ARENA_MAX=2 --env MALLOC_TRIM_THRESHOLD_=262144 \
+  --entrypoint python3 "${VISION_DOCKER_IMAGE:-tensorfold-dsv41:dsv41-mul1-tp2-83e288e5401c}" "$@" --idle-unload-s "${VISION_IDLE_UNLOAD_S:-300}"

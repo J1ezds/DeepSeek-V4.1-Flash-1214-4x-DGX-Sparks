@@ -92,7 +92,7 @@ assert args.vision_n_layers > 0
 _model = None
 _lock = threading.Lock()
 _video_lock = threading.Lock()
-_last = time.time()
+_last = time.monotonic()
 
 # Span rows by image content: the ViT is the expensive part (~0.3-1.2 s per image) and the prompt
 # cache never covers it, so an image encoded once is served from here when it comes back - a
@@ -104,6 +104,34 @@ _cache_bytes = 0
 
 def log(*x):
     print(time.strftime("%H:%M:%S"), *x, flush=True)
+
+
+_ssd = None
+if int(os.environ.get("VISION_SSD_GIB","0")) > 0:
+    from vision_ssd import VisionSSD, fingerprint
+    try:
+        _ssd = VisionSSD(os.environ["VISION_SSD_DIR"], int(os.environ["VISION_SSD_GIB"]) << 30,
+                         fingerprint(a.model, os.environ["VISION_MODEL_REVISION"], __file__), log)
+    except OSError as exc:
+        log(f"vision SSD unavailable: {type(exc).__name__}, errno={exc.errno}")
+
+
+def _remember(key, entry):
+    global _cache_bytes
+    if not a.cache_mb or key in _cache:
+        return
+    if _mem_avail_mib() < 4096:
+        _cache.clear()
+        _cache_bytes = 0
+        return
+    size = len(entry["blob"])
+    if size > a.cache_mb << 20:
+        return
+    while _cache_bytes + size > (a.cache_mb << 20) and _cache:
+        _, evicted = _cache.popitem(last=False)
+        _cache_bytes -= len(evicted["blob"])
+    _cache[key] = entry
+    _cache_bytes += size
 
 
 def load():
@@ -356,16 +384,23 @@ def handle(req):
                 raw = fetch(r)
                 key = hashlib.sha256(raw).digest()
                 hit = _cache.get(key)
+                tier = "ram"
+                if hit is None and _ssd is not None:
+                    hit = _ssd.get(key)
+                    tier = "ssd"
                 if hit is not None:  # the rows of an image already sent: no ViT, no rows copied again
                     total += hit["rows"]
                     if total > limit:
                         raise TooManyRows("at most %d image tokens per request; the first %d of %d images already take %d"
                                           % (limit, k, len(recs), total))
-                    _cache.move_to_end(key)
+                    if tier == "ssd":
+                        _remember(key,hit)
+                    else:
+                        _cache.move_to_end(key)
                     blobs.append(hit["blob"])
                     out.append({"rows": hit["rows"], "hash": hit["hash"], "grid": hit["grid"], "ms": 0.0,
                                 "bytes": len(raw), "cached": True})
-                    log(f"image {len(raw)} B -> {hit['grid'][2]}x{hit['grid'][3]} tokens ({hit['rows']} rows) cached "
+                    log(f"image {len(raw)} B -> {hit['grid'][2]}x{hit['grid'][3]} tokens ({hit['rows']} rows) cached {tier} "
                         f"[{len(_cache)} images, {_cache_bytes / 2**20:.0f} MiB]")
                     continue
                 t0 = time.time()
@@ -386,17 +421,10 @@ def handle(req):
                 out.append({"rows": rows, "hash": int.from_bytes(key[:8], "little"), "grid": g, "ms": round(ms, 1),
                             "bytes": len(raw)})
                 log(f"image {len(raw)} B -> {g[2]}x{g[3]} tokens ({rows} rows) in {ms:.0f} ms")
-                if a.cache_mb > 0 and key not in _cache and len(blob) <= (a.cache_mb << 20):
-                    if _mem_avail_mib() < 4096:
-                        _cache.clear()
-                        _cache_bytes = 0
-                    else:
-                        _cache[key] = {"rows": rows, "hash": int.from_bytes(key[:8], "little"), "grid": g,
-                                       "blob": blob}
-                        _cache_bytes += len(blob)
-                        while _cache_bytes > (a.cache_mb << 20) and _cache:
-                            _, evicted = _cache.popitem(last=False)
-                            _cache_bytes -= len(evicted["blob"])
+                entry = dict(rows=rows, grid=g, blob=blob, hash=int.from_bytes(key[:8],"little"))
+                if _ssd is not None:
+                    _ssd.put(key,entry)
+                _remember(key,entry)
         finally:
             if encoded:
                 gc.collect()
@@ -444,7 +472,7 @@ class H(socketserver.BaseRequestHandler):
                 hdr, data = {"ok": False, "error": str(e)[:500]}, b""
                 if isinstance(e, TooManyRows):
                     hdr["code"] = "too_many_rows"
-            _last = time.time()
+            _last = time.monotonic()
             j = json.dumps(hdr).encode()
             s.sendall(struct.pack("<I", len(j)) + j + struct.pack("<Q", len(data)) + data)
 
@@ -484,10 +512,11 @@ class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
 def unloader():
     global _model
     while a.idle_unload_s > 0:
-        time.sleep(30)
+        time.sleep(5)
         with _lock:
-            if _model is not None and time.time() - _last > a.idle_unload_s:
+            if _model is not None and time.monotonic() - _last > a.idle_unload_s:
                 _model = None
+                gc.collect()
                 torch.cuda.empty_cache()
                 log("idle: weights unloaded")
 
@@ -500,7 +529,7 @@ if __name__ == "__main__":
     # encoder restart gets its rows late, not a refusal).
     srv = S((a.host, a.port), H)
     warm()
-    _last = time.time()
+    _last = time.monotonic()
     threading.Thread(target=unloader, daemon=True).start()
     log(f"listening on {a.host}:{a.port}; image cache {a.cache_mb} MiB" if a.cache_mb > 0
         else f"listening on {a.host}:{a.port}; image cache off")

@@ -8,12 +8,22 @@ set -euo pipefail
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/common.sh"
 load_config
 check_fleet_consistency
-if [[ "$TP_RANKS" == 8 && "$DRY_RUN" == 1 ]]; then
-  log "DRY_RUN=1 — would prepare ranks 0-7 in $WEIGHTS_SUBDIR with $ENGINE_BUILD_DIR."
+if [[ "$DRY_RUN" == 1 ]]; then
+  log "DRY_RUN=1 — would check $TP_RANKS ranks in $WEIGHTS_SUBDIR with $ENGINE_BUILD_DIR."
   exit 0
 fi
 check_spark8
 acquire_lifecycle_lock
+
+# The four .dsw files and Engram tables with this name also serve v1.6.
+# Only rebuild into the independent v1.7 directory, never over the shared files.
+if [[ "$TP_RANKS" == 4 && "$WEIGHTS_SUBDIR" == ds41f-1214-uncensored ]]; then
+  if [[ "$FORCE_PREPARE" != 1 ]] && weights_ready; then
+    log "All four shared manifests and file sizes match. Keeping existing rank files."
+    exit 0
+  fi
+  fail E_WEIGHTS "Shared v1.6 rank files are read-only here. To build isolated copies, set WEIGHTS_SUBDIR=ds41f-1214-uncensored-v17 for prepare and start."
+fi
 
 for cmd in python3 rsync ssh sha256sum flock; do
   command -v "$cmd" >/dev/null 2>&1 || fail E_DEPS "Missing required command: $cmd"
@@ -28,40 +38,53 @@ ensure_built
 B="$ENGINE_DIR/$ENGINE_BUILD_DIR/weights"
 ENGRAM_PACK="$ENGINE_DIR/$ENGINE_BUILD_DIR/engram/engram_pack"
 STAGING="$HOME/dsgb10/staging-${WEIGHTS_SUBDIR}"
-LOAD_BIN=dsgb10/bin/dsw_load
+LOAD_BIN=dsgb10/bin-uncensored-v17/dsw_load
 if [[ "$TP_RANKS" == 8 ]]; then
   LOAD_BIN=dsgb10/bin-tp8/dsw_load
 fi
 
 mkdir -p "$CHECKPOINT_DIR" "$STAGING"
 
-log "Downloading/verifying $HF_REPO @ $HF_REVISION into $CHECKPOINT_DIR ..."
-if command -v hf >/dev/null 2>&1; then
-  hf download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
-elif command -v huggingface-cli >/dev/null 2>&1; then
-  huggingface-cli download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
-else
-  fail E_DEPS "Neither 'hf' nor 'huggingface-cli' found in PATH. Install huggingface_hub first."
+if [[ "$HF_REPO" != OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored || "$HF_REVISION" != fd9ada7b1790658c30f1b930e5bcff3ca2d0a409 ]]; then
+  fail E_CONFIG "The Uncensored project requires its pinned revision."
 fi
+if [[ "$AUTO_DOWNLOAD" == 1 ]]; then
+  log "Checking the mirror for $HF_REPO @ $HF_REVISION ..."
+  if command -v hf >/dev/null 2>&1; then
+    hf download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    huggingface-cli download "$HF_REPO" --revision "$HF_REVISION" --local-dir "$CHECKPOINT_DIR" --max-workers 8
+  else
+    fail E_DEPS "Install huggingface_hub or use the complete local checkpoint with AUTO_DOWNLOAD=0."
+  fi
+fi
+log "Checking local files for $HF_REPO @ $HF_REVISION ..."
+(cd "$CHECKPOINT_DIR" && sha256sum --quiet --check "$ROOT_DIR/scripts/checkpoint-uncensored.sha256") ||
+  fail E_WEIGHTS "Local checkpoint is missing or failed SHA-256 validation."
 
+WEIGHT_VIEW="$HOME/dsgb10/checkpoints-v17/DeepSeek-V4.1-Flash-1214-Uncensored"
+python3 "$ROOT_DIR/scripts/model-view.py" "$CHECKPOINT_DIR" "$WEIGHT_VIEW"
 log "Planning tensor split and generating engram_hashmap.bin ..."
-"$B/dsw_convert" --ckpt "$CHECKPOINT_DIR" --rank 0 --plan
+"$B/dsw_convert" --ckpt "$WEIGHT_VIEW" --rank 0 --plan
 python3 "$ENGINE_DIR/engine/engram/py/make_hashmap_stdlib.py" "$CHECKPOINT_DIR" "$STAGING/engram_hashmap.bin"
 
 for ((r=0; r<TP_RANKS; r++)); do
   h="${RANK_HOSTS[r]}"
-  dirs="~/dsgb10/bin ~/dsgb10/logs ~/dsgb10/service ~/dsgb10/spill"
+  dirs="$FLEET_BIN_DIR $FLEET_LOG_DIR $FLEET_SERVICE_DIR $(fleet_get "RANK${r}_SPILL")"
   if [[ "$TP_RANKS" == 8 ]]; then
     dirs="~/dsgb10/bin-tp8 $FLEET_LOG_DIR $FLEET_SERVICE_DIR $(fleet_rank "$(fleet_get "RANK${r}_SPILL")" "$r")"
   fi
   run_on_rank "$r" "$h" "mkdir -p $dirs ~/dsgb10/weights/$WEIGHTS_SUBDIR ~/dsgb10/engram/$WEIGHTS_SUBDIR"
   if [[ "$r" == 0 ]]; then
-    cp -f "$STAGING/engram_hashmap.bin" "$HOME/dsgb10/engram/$WEIGHTS_SUBDIR/engram_hashmap.bin"
-    cp -f "$B/dsw_load" "$HOME/$LOAD_BIN"
+    # A shared inode must never be updated in place.
+    mapfile_path="$HOME/dsgb10/engram/$WEIGHTS_SUBDIR/engram_hashmap.bin"
+    cp "$STAGING/engram_hashmap.bin" "$mapfile_path.tmp.$$"
+    mv -f "$mapfile_path.tmp.$$" "$mapfile_path"
+    # Use the project-local loader on the master.
   else
-    rsync -a --partial --inplace -e "ssh -o BatchMode=yes" \
+    rsync -a --ignore-times -e "ssh -o BatchMode=yes" \
       "$STAGING/engram_hashmap.bin" "$h:~/dsgb10/engram/$WEIGHTS_SUBDIR/engram_hashmap.bin"
-    rsync -a --partial --inplace -e "ssh -o BatchMode=yes" \
+    rsync -a -e "ssh -o BatchMode=yes" \
       "$B/dsw_load" "$h:~/$LOAD_BIN"
   fi
 done
@@ -81,18 +104,18 @@ for ((r=0; r<TP_RANKS; r++)); do
   if [[ "$r" == 0 ]]; then
     wpath="$HOME/dsgb10/weights/$WEIGHTS_SUBDIR/rank0.dsw"
     edir="$HOME/dsgb10/engram/$WEIGHTS_SUBDIR"
-    "$B/dsw_convert" --ckpt "$CHECKPOINT_DIR" --rank 0 --out "${wpath}.tmp"
-    "$B/dsw_verify" --ckpt "$CHECKPOINT_DIR" --file "${wpath}.tmp" --threads 4
-    "$ENGRAM_PACK" "$CHECKPOINT_DIR" "$STAGING" 0
-    "$HOME/$LOAD_BIN" "${wpath}.tmp" --verify-crc --rank 0
+    "$B/dsw_convert" --ckpt "$WEIGHT_VIEW" --rank 0 --out "${wpath}.tmp"
+    "$B/dsw_verify" --ckpt "$WEIGHT_VIEW" --file "${wpath}.tmp" --threads 4
+    "$ENGRAM_PACK" "$WEIGHT_VIEW" "$STAGING" 0
+    "$B/dsw_load" "${wpath}.tmp" --verify-crc --rank 0
     mv -f "${wpath}.tmp" "$wpath"
     mv -f "$STAGING/$e1" "$edir/$e1"
     mv -f "$STAGING/$e14" "$edir/$e14"
   else
     wpath="$STAGING/rank${r}.dsw"
-    "$B/dsw_convert" --ckpt "$CHECKPOINT_DIR" --rank "$r" --out "$wpath"
-    "$B/dsw_verify" --ckpt "$CHECKPOINT_DIR" --file "$wpath" --threads 4
-    "$ENGRAM_PACK" "$CHECKPOINT_DIR" "$STAGING" "$r"
+    "$B/dsw_convert" --ckpt "$WEIGHT_VIEW" --rank "$r" --out "$wpath"
+    "$B/dsw_verify" --ckpt "$WEIGHT_VIEW" --file "$wpath" --threads 4
+    "$ENGRAM_PACK" "$WEIGHT_VIEW" "$STAGING" "$r"
     rsync -a --partial --inplace --info=progress2 -e "ssh -o BatchMode=yes" \
       "$wpath" "$h:~/dsgb10/weights/$WEIGHTS_SUBDIR/rank${r}.dsw.tmp"
     rsync -a --partial --inplace --info=progress2 -e "ssh -o BatchMode=yes" \

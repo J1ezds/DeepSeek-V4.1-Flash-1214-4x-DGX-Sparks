@@ -10,12 +10,10 @@ esac
 # shellcheck source=scripts/common.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/scripts/common.sh"
 load_config
-if [[ "$TP_RANKS" == 8 ]]; then
-  check_fleet_consistency
-  if [[ "$DRY_RUN" == 1 ]]; then
-    log "DRY_RUN=1 — would check ranks 0-7 using $FLEET_FILE."
-    exit 0
-  fi
+check_fleet_consistency
+if [[ "$DRY_RUN" == 1 ]]; then
+  log "DRY_RUN=1 — would check $TP_RANKS ranks using $FLEET_FILE ($SERVICE_ROOT)."
+  exit 0
 fi
 export FLEET="$FLEET_FILE"
 

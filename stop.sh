@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Stop the DeepSeek-V4.1-Flash-1214 service across all DGX Sparks, archive rank/frontend logs
 # (keeping the newest LOG_KEEP archives), and verify no stray dsgb10_rank or dsfront processes remain.
-# Auto-detects an active TP=8 service when TP_RANKS is not set.
+# Uses this project’s configured fleet. Does not infer a different service from unrelated PID files.
 #
 # Usage:
-#   ./stop.sh              Graceful stop (auto-detects TP=4 or TP=8; keeps sessions for next start)
+#   ./stop.sh              Graceful stop (keeps sessions for next start)
 #   ./stop.sh --forget     Stop and clear kept sessions on every rank
 #   TP_RANKS=8 ./stop.sh   Explicitly stop/forget all eight ranks
 #   DRY_RUN=1 ./stop.sh    Print plan without stopping
@@ -15,11 +15,8 @@ esac
 
 # shellcheck source=scripts/common.sh
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/scripts/common.sh"
-detect_active_tp_ranks
 load_config
-if [[ "$TP_RANKS" == 8 ]]; then
-  check_fleet_consistency
-fi
+check_fleet_consistency
 export FLEET="$FLEET_FILE"
 
 FORGET=0
@@ -37,9 +34,23 @@ if [[ "$TP_RANKS" == 8 && "$DRY_RUN" == 1 ]]; then
   exit 0
 fi
 
+if [[ "$DRY_RUN" != 1 && "$TP_RANKS" == 4 ]]; then
+  # service.sh can reap by name if recovering a dead supervisor. Do not let
+  # stale v1.7 PID files touch a v1.6 process after a rollback.
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    [[ -z "$exe" || "$exe" == "$SERVICE_ROOT/bin/"* ]] ||
+      fail E_BUSY "Found a process from another deployment ($exe). Use its own stop.sh."
+  done < <(pgrep -u "$(id -u)" -x 'dsgb10_rank|dsfront' || true)
+fi
+
 # Warn if any requests are currently running or waiting.
-open=$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/metrics" 2>/dev/null \
+open=""
+if [[ "$DRY_RUN" != 1 ]]; then
+  open=$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/metrics" 2>/dev/null \
   | awk '/^tensorfold:requests_(running|waiting) /{s+=$2} END{if(NR) print s}' || true)
+fi
 if [[ -n "$open" && "$open" != 0 ]]; then
   warn W_OPEN "$open request(s) currently running or waiting on port $PORT."
 fi
@@ -67,12 +78,12 @@ fi
 # Archive current logs from rank 0 (if present).
 if [[ -d "$SERVICE_ROOT/logs" ]]; then
   mkdir -p "$LOG_ARCHIVE_DIR"
-  archive="$LOG_ARCHIVE_DIR/ds41f-1214-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
+  archive="$LOG_ARCHIVE_DIR/ds41f-1214-uncensored-v17-$(date -u +%Y%m%dT%H%M%SZ)-$$.tar.gz"
   tar -czf "$archive.tmp" -C "$SERVICE_ROOT/logs" . 2>/dev/null && mv -f "$archive.tmp" "$archive" || rm -f "$archive.tmp"
   python3 - "$LOG_ARCHIVE_DIR" "$LOG_KEEP" <<'PY'
 from pathlib import Path
 import sys
-archives = sorted(Path(sys.argv[1]).glob("ds41f-1214-*.tar.gz"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+archives = sorted(Path(sys.argv[1]).glob("ds41f-1214-uncensored-v17-*.tar.gz"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
 for p in archives[int(sys.argv[2]):]:
     p.unlink()
 PY

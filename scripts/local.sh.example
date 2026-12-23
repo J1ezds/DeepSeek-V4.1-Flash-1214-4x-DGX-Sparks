@@ -1,27 +1,44 @@
 #!/usr/bin/env bash
-# Copy to scripts/local.sh (gitignored). Exported environment variables take precedence over it.
-# Full list of settings and defaults: scripts/config.sh
+# Copy to scripts/local.sh on rank 0. Set the same SSH names in your fleet file.
+TP_RANKS=4
+WORKER=ring-node-1
+WORKER2=ring-node-2
+WORKER3=ring-node-3
+FLEET_FILE="$HOME/fleet-uncensored-v17.conf"
+FABRIC_MODE=ring
+NEXT_DEV0=rocep1s0f0
+NEXT_DEV1=roceP2p1s0f0
+PREV_DEV0=rocep1s0f1
+PREV_DEV1=roceP2p1s0f1
+GID_INDEX=3
 
-# --- Four DGX Sparks (rank 0 is this Spark) ---------------------------------------------------------------------------
-# Key-based SSH without a password prompt. On a switch any order works; on a switchless ring
-# list WORKER, WORKER2, WORKER3 in physical ring order (rank 0 -> rank 1 -> rank 2 -> rank 3 -> rank 0).
-WORKER=spark2
-WORKER2=spark3
-WORKER3=spark4
-
-# --- Endpoint ---------------------------------------------------------------------------------------------------------
+# Local clients only. Configure authentication before changing the bind address.
+LISTEN_ADDRS=127.0.0.1
 PORT=8888
-API_KEY_FILE=none                   # or ~/api-key (chmod 600) to require Bearer / x-api-key auth
-LISTEN_ADDRS=auto                   # auto binds loopback + LAN + ConnectX-7 + Tailscale IPv4 addresses
+API_KEY_FILE=none
+DERISKED=0
+HF_REPO=OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored
+HF_REVISION=fd9ada7b1790658c30f1b930e5bcff3ca2d0a409
+MODEL_NAME=DeepSeek-V4.1-Flash-1214-Uncensored
+export CHECKPOINT_DIR="$HOME/models/hf/$MODEL_NAME"
+AUTO_DOWNLOAD=0
+# For a fresh conversion. Keep WEIGHTS, HASHMAP and ENGRAM in the fleet file in sync.
+WEIGHTS_SUBDIR=ds41f-1214-uncensored-v17
+LOG_ARCHIVE_DIR="$HOME/dsgb10/archives-uncensored-v17"
 
-# --- Checkpoint & fleet -----------------------------------------------------------------------------------------------
-# DERISKED=1                        # 0 (default) = deepseek-ai/DeepSeek-V4.1-Flash-1214; 1 = Blackfrost-Research DERISKED-FP8
-# CHECKPOINT_DIR="$HOME/models/hf/DeepSeek-V4.1-Flash-1214"  # derived automatically from DERISKED when unset
-# FLEET_FILE="$HOME/fleet.conf"     # generated automatically if absent; set explicitly for custom ring IPs
-
-# --- Serving options --------------------------------------------------------------------------------------------------
 MAX_CTX=1048576
+MAX_TOKENS=262144
 SLOTS=16
 BIG_SLOTS=16
-# OEA=4,12,9                        # uncomment for opt-in lossy multi-user MoE (+15-16% c16 tok/s)
-# THINKING=1                        # uncomment to enable thinking by default when requests omit it
+OEA=off
+ENGINE_EXTRA_ARGS="--session-gib 5 --disk-gib 64 --setenv DSGB10_PF_SCRATCH=1 --slice 0 --kv-pool 8388608"
+
+# Local side-encoder on rank 0. The Docker image must already exist on the host.
+VISION=1
+VISION_PYTHON="$ROOT_DIR/scripts/vision-python"
+# export VISION_DOCKER_IMAGE=my-local-vision:latest
+VISION_CACHE_MB=1024
+export VISION_SSD_GIB=10
+export VISION_SSD_DIR="$HOME/dsgb10/vision-ssd-uncensored-v17"
+export VISION_MODEL_REVISION="$HF_REVISION"
+export VISION_IDLE_UNLOAD_S=300
