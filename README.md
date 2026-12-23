@@ -1,3 +1,13 @@
+# 四台 DGX Spark 环网 · OpenUncensored v1.8
+
+本分支以 [MiaAI-Lab v1.8 的部署提交](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks/commit/bf49b60339be353f8b77ad8e8229f19cfca92c0d) 为基线，使用 [OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored/tree/fd9ada7b1790658c30f1b930e5bcff3ca2d0a409)。16 个槽位共享 8,388,608 个 KV 位置。保留 v1.8 的双块预填充和原生图片调度，关闭自适应图片 token。视觉特征可在内存与 SSD 间复用。
+
+**[本分支部署说明](SPARK4.md)** · [运行参数](scripts/local.sh.example) · [四机双链路配置](ds41f-4xgx10-switchless/fleet/uncensored-v18.conf.example) · [模型校验清单](scripts/checkpoint-uncensored.sha256)
+
+下方保留上游 v1.8 的说明和基准数据。本分支的模型、权重目录、缓存及启动步骤以 [SPARK4.md](SPARK4.md) 为准。
+
+---
+
 <h1 align="center">DeepSeek-V4.1-Flash-1214 for 4x DGX Sparks</h1>
 
 <p align="center">

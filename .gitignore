@@ -13,3 +13,11 @@ scripts/local.sh
 fleet.conf
 # local handoff docs
 handoff_v*.md
+# Local Spark deployment files and generated weights
+.DS_Store
+fleet-uncensored-v17.conf
+fleet-uncensored-v18.conf
+*.safetensors
+*.dsw
+*.spill
+*.rows

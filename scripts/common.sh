@@ -69,7 +69,10 @@ load_config() {
   fi
   # shellcheck source=scripts/config.sh
   source "$ROOT_DIR/scripts/config.sh"
-  SERVICE_ROOT="$HOME/dsgb10/service"
+  SERVICE_ROOT="$HOME/dsgb10/service-uncensored-v18"
+  if [[ "$TP_RANKS" == 4 && "$CF_MLP_FILE" == '~/cfmlp_cml.bin' ]]; then
+    CF_MLP_FILE='~/cfmlp_cml-uncensored-v18.bin'
+  fi
   RANK_HOSTS=(local "$WORKER" "$WORKER2" "$WORKER3")
   if [[ "$TP_RANKS" == 8 ]]; then
     RANK_HOSTS+=("$WORKER4" "$WORKER5" "$WORKER6" "$WORKER7")
@@ -179,6 +182,23 @@ check_fleet_consistency() {
     SERVICE_ROOT=${DSGB10_HOME:-$(fleet_local "$FLEET_SERVICE_DIR")}
   elif [[ ! -f "$FLEET_FILE" ]]; then
     fail E_CONFIG "Fleet file not found: $FLEET_FILE (copy ds41f-4xgx10-switchless/fleet/homelab.conf or set FLEET_FILE in scripts/local.sh)."
+  fi
+  # Keep the v1.7 service and its saved sessions available for rollback.
+  if [[ "$TP_RANKS" == 4 ]]; then
+    FLEET="$FLEET_FILE"
+    source "$ENGINE_DIR/engine/server/fleet.sh"
+    fleet_load "$FLEET_FILE" || fail E_CONFIG "Invalid fleet: $FLEET_FILE"
+    [[ $(fleet_local "$FLEET_SERVICE_DIR") == "$SERVICE_ROOT" &&
+       ${DSGB10_HOME:-$SERVICE_ROOT} == "$SERVICE_ROOT" &&
+       "$FLEET_BIN_DIR" == '~/dsgb10/bin-uncensored-v18' &&
+       "$FLEET_LOG_DIR" == '~/dsgb10/logs-uncensored-v18' &&
+       $(fleet_local "$FLEET_RING_LOCK") == "$HOME/dsgb10/ring.lock" &&
+       ${RING_LOCK:-$HOME/dsgb10/ring.lock} == "$HOME/dsgb10/ring.lock" ]] ||
+      fail E_CONFIG "The v1.8 TP4 project requires its own fleet paths and the shared ring lock."
+    for ((r=0; r<TP_RANKS; r++)); do
+      [[ $(fleet_get "RANK${r}_SPILL") == '~/dsgb10/spill-uncensored-v18' ]] ||
+        fail E_CONFIG "Rank $r must use the v1.8 spill directory."
+    done
   fi
   for ((r=1; r<TP_RANKS; r++)); do
     expected="${RANK_HOSTS[r]}"
@@ -297,7 +317,7 @@ ensure_built() {
   local cache="$ENGINE_DIR/$ENGINE_BUILD_DIR/CMakeCache.txt"
   local front_bin="$ENGINE_DIR/frontend/target/release/dsfront"
   local need_eng=0 need_front=0
-  if [[ "$REBUILD" == 1 || ! -x "$eng_bin" ]]; then
+  if [[ "$REBUILD" == 1 || ! -x "$eng_bin" || ! -x "$ENGINE_DIR/$ENGINE_BUILD_DIR/weights/dsw_load" ]]; then
     need_eng=1
   elif [[ "$TP_RANKS" == 8 || -f "$cache" ]] && ! grep -qs "^DSGB10_RANKS:STRING=$TP_RANKS$" "$cache"; then
     need_eng=1
@@ -311,7 +331,7 @@ ensure_built() {
   fi
   if [[ "$need_eng" == 1 ]]; then
     log "Building C++/CUDA engine (sm_121a)..."
-    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify)
+    (cd "$ENGINE_DIR" && cmake -S engine -B "$ENGINE_BUILD_DIR" -DDSGB10_RANKS="$TP_RANKS" && cmake --build "$ENGINE_BUILD_DIR" -j4 --target dsgb10_rank dsw_convert engram_pack dsw_verify dsw_load)
   fi
   if [[ "$need_front" == 1 ]]; then
     log "Building Rust frontend (dsfront)..."
@@ -562,7 +582,12 @@ stop_vision_encoder() {
   local pidf="$SERVICE_ROOT/run/vision.pid"
   local pid=""
   [[ -f "$pidf" ]] && pid=$(cat "$pidf" 2>/dev/null || true)
-  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null; then
+    # A PID may be stale after a crash. Only stop this project's vision worker.
+    if ! grep -Fqxz -- "$ENGINE_DIR/tools/vision/vision_encoder.py" "/proc/$pid/cmdline"; then
+      warn W_VISION "Ignoring unrelated process in stale $pidf (pid $pid)."
+      return 1
+    fi
     kill -TERM "$pid" 2>/dev/null || true
     local i
     for ((i = 0; i < 20; i++)); do
